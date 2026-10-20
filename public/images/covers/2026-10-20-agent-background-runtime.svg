@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="title desc">
+<title id="title">后台任务完成以后，谁来唤醒 Agent？</title><desc id="desc">事件驱动 Agent 的启动、等待、唤醒与续接。任务完成事实与续接资格需要分开管理。</desc>
+<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0 0L9 4.5L0 9" fill="#397963"/></marker><marker id="red" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0 0L9 4.5L0 9" fill="#c04436"/></marker></defs>
+<rect width="1600" height="900" fill="#faf9f5"/>
+<style>text{font-family:"PingFang SC","Microsoft YaHei",sans-serif;fill:#22342f} .title{font-size:38px;font-weight:600} .label{font-size:24px;font-weight:500} .small{font-size:20px} .note{font-size:18px;fill:#59645f} .line{fill:none;stroke:#397963;stroke-width:3;marker-end:url(#arrow)} .gap{fill:none;stroke:#c04436;stroke-width:4;stroke-dasharray:10 7;marker-end:url(#red)}</style>
+<text x="90" y="110" class="small" text-anchor="start">KONH  /  AGENT SYSTEMS</text>
+<text x="90" y="218" class="title" text-anchor="start">后台任务完成以后，</text>
+<text x="90" y="282" class="title" text-anchor="start">谁来唤醒 Agent？</text>
+<text x="90" y="340" class="label" text-anchor="start">从 Codex background task 看事件、状态与调度</text>
+<rect x="90" y="490" width="410" height="110" rx="12" fill="#e8f2ec" stroke="#a2c3b0"/><text x="295.0" y="523" class="label" text-anchor="middle">后台工作</text><text x="295.0" y="553" class="note" text-anchor="middle">执行测试与构建</text>
+<rect x="595" y="490" width="410" height="110" rx="12" fill="#e8f2ec" stroke="#a2c3b0"/><text x="800.0" y="523" class="label" text-anchor="middle">完成事件</text><text x="800.0" y="553" class="note" text-anchor="middle">保存结果与身份</text>
+<rect x="1100" y="490" width="410" height="110" rx="12" fill="#e8f2ec" stroke="#a2c3b0"/><text x="1305.0" y="523" class="label" text-anchor="middle">下一轮 Agent</text><text x="1305.0" y="553" class="note" text-anchor="middle">读取结果并继续</text>
+<path class="line" d="M500 545 H584"/>
+<path class="gap" d="M1005 545 H1089"/>
+<text x="1047" y="460" class="small" text-anchor="middle">续接资格</text>
+<text x="90" y="730" class="label" text-anchor="start">完成事实 ≠ 自动继续的授权</text>
+<text x="90" y="785" class="small" text-anchor="start">EVENT  →  STATE  →  SCHEDULER  →  CONTEXT  →  TURN</text>
+</svg>

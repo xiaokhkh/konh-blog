@@ -1,0 +1,224 @@
+---
+title: 后台任务完成以后，谁来唤醒 Agent？
+description: 从 Personal Agent 与 OpenClaw 的边界，走到 Codex
+  后台任务的续接缺口：拆开事件、状态、调度与上下文，结合社区源码理解 Agent 的启动、等待、唤醒与续接。
+pubDate: 2026-10-20
+tags:
+  - agents
+  - codex
+  - architecture
+  - event-driven
+cover: /images/covers/2026-10-20-agent-background-runtime.svg
+coverAlt: 后台工作、完成事件与下一轮 Agent 之间的连接，红色虚线标出续接资格判断。
+---
+
+**资料核查日期：2026 年 10 月 20 日。** 本文基于官方文档、Codex 社区讨论，以及公开源码与社区分支的静态阅读。没有编译运行文中 fork；测试覆盖指读到了相应测试代码，不代表独立复跑通过。公开主分支、CLI 发布版和桌面宿主的行为需要分别看待。
+
+这次讨论起于一个很自然的问题：“Personal Agent 不就是 OpenClaw 吗？”
+
+我最初想用单会话与多会话、外置记忆与 Graph Agent 来区分它们。但这条边界并不稳固。OpenClaw 已有跨会话工具、子 Agent 编排、记忆与定时执行；Personal Agent 描述的是产品要承担的角色，Graph 描述的则是组织状态或工作关系的一种方式，两者不是同一维度。[OpenClaw 会话工具](https://docs.openclaw.ai/session-tool)、[记忆架构](https://docs.openclaw.ai/concepts/memory-architecture)、[Heartbeat](https://docs.openclaw.ai/heartbeat)
+
+真正值得追问的，是一个 Agent 能不能围绕目标持续工作：上下文如何选择，状态在哪里保存，等待期间谁负责，外部结果回来以后怎样继续。
+
+Claude Code 与 Codex 的 background task 体验，给了这个问题一个具体入口。**后台任务可以运行，不等于任务完成后 Agent 会自动继续。** 差异往往出现在模型之外：运行时怎样将完成事件转成下一轮执行。
+
+## 一、后台任务至少有四层能力
+
+假设我让 Agent 跑一个需要十分钟的测试，失败后分析原因。我期待的是：它把测试交出去，我可以继续讨论别的事，测试结束后它再处理结果。
+
+这件事包含四个不同承诺：
+
+| 能力 | 系统必须做到什么 |
+| --- | --- |
+| 后台执行 | 命令或子任务不必阻塞当前工具调用 |
+| 前台可用 | 后台工作期间，主会话仍能处理其他请求 |
+| 完成通知 | 结果被送到正确的会话，带有可识别的任务身份 |
+| 自动续接 | 主会话已经停止推理时，结果仍能触发后续执行 |
+
+Claude Code 将这些动作组合成了较连贯的交互：`Ctrl+B` 可将运行中的命令或 Agent 转到后台，`/tasks` 用于查看任务；命令有任务 ID 和输出文件。后台子 Agent 的完成结果会作为通知进入后续轮次。[交互文档](https://code.claude.com/docs/en/interactive-mode#background-bash-commands)、[子 Agent 文档](https://code.claude.com/docs/en/sub-agents#tools-permissions-and-results-of-background-subagents)
+
+这能解释部分用户为什么觉得它更顺手，但不是一个覆盖所有版本与场景的性能结论。我们接下来讨论的是这个特定工作流的机制。
+
+## 二、Codex 已经有事件驱动，缺口在连接处
+
+“Codex 没有采用事件驱动”是一个过度概括。
+
+我们检查的 Codex 公开代码已有后台进程、异步退出监听和完成事件。退出监听器会等待进程结束并产生 `ExecCommandEnd`，不需要模型持续推理才能发现退出。[退出监听源码](https://github.com/openai/codex/blob/main/codex-rs/core/src/unified_exec/async_watcher.rs)
+
+子 Agent 也有完成通知。然而在检查到的通知路径中，MultiAgentV2 传入 `trigger_turn: false`，另一条路径调用 `inject_fragment_without_turn(...)`。这意味着结果可以被递送，却不会由这条路径主动启动父会话的新一轮推理。[Agent 控制源码](https://github.com/openai/codex/blob/main/codex-rs/core/src/agent/control.rs)
+
+**产生事件、保存事件、展示事件、启动执行，是四种不同动作。** 某条路径把前三件事做了，并不能推出第四件事也自动发生。
+
+截至核查日期，社区的 [#32188](https://github.com/openai/codex/issues/32188) 仍在请求“后台命令完成后唤醒空闲会话”；[#22003](https://github.com/openai/codex/issues/22003) 讨论后台输出注入；[#29922](https://github.com/openai/codex/issues/29922) 则提出独立的 Monitor 工具。相关讨论包含实际场景、参考实现和验证材料，但不能把社区 fork 当成官方已经发布的能力。
+
+因此，更准确的判断是：Codex 已有事件、消息与调度基础，特定后台完成路径的自动续接契约仍需要补完整。宿主层可以增加其他续接机制，这个结论不应扩大成整个 Codex 产品都无法后台工作。
+
+## 三、横向看职责，纵向看执行
+
+下面这张图把两种关系放在一起：
+
+- 横向是同一层的模块分工。
+- 纵向是一次请求穿过各层，以及后台结果返回后再次进入执行。
+- 绿色是已核对的基础机制；灰色是架构扩展，不代表已确认 Codex 具备该完整模块。
+- 红色虚线是后台完成到自动续接的连接缺口，包含登记、去重、取消校验、忙时保留与空闲准入。
+
+[![Agent 六层架构：横向模块分工、中间向下的请求执行链路，以及右侧向上的后台完成事件。红色虚线标出完成事件到调度器的续接缺口。](/images/uploads/2026-10-20-agent-background-runtime/architecture.svg)](/images/uploads/2026-10-20-agent-background-runtime/architecture.svg)
+
+*点击查看原尺寸。图为逻辑分层示意，不是 Codex 官方模块图；部分跨层读写关系为保持清晰未逐一画出。*
+
+六层分别回答六个问题：
+
+| 层次 | 核心问题 |
+| --- | --- |
+| 交互层 | 用户从哪里发请求，又在哪里看结果？ |
+| 目标层 | 要完成什么，哪些工作互相依赖？ |
+| 运行与调度层 | 哪个事件应该触发哪个会话，何时执行？ |
+| 状态与上下文层 | 什么事实需要保存，这轮需要看到哪些信息？ |
+| Agent 执行层 | 模型如何判断、调用工具并决定继续或结束？ |
+| 工具与环境层 | 谁真正运行命令、调用 API、产生结果？ |
+
+层次是职责边界，不要求每一层独立部署。一个进程就能包含这些模块。对小系统而言，先把接口和状态语义分清，比先拆服务更重要。
+
+## 四、用后台测试走一遍启动、等待、唤醒与续接
+
+先区分四个对象：
+
+| 对象 | 含义 |
+| --- | --- |
+| Agent | 职责、模型、工具与权限等配置所形成的执行主体 |
+| Session | 一段持续交互的历史、关联目标与待处理信息 |
+| Turn | 一次被激活后的推理与行动过程，可以包含多次模型和工具调用 |
+| Task | 需要完成的工作及其状态，可以跨多个 Turn |
+
+**Turn 结束，Task 可以继续。** Agent 的长期连续性依靠状态和调度维持，不要求模型请求一直挂着。
+
+### 启动：先给任务身份，再移交执行
+
+Agent 决定运行测试。运行时创建任务记录，保存任务 ID、所属会话、执行句柄、结果位置和完成策略，再交给执行器。
+
+工具可以立即返回：
+
+```json
+{
+  "task_id": "test-42",
+  "status": "running",
+  "completion_notification": "registered"
+}
+```
+
+这里的 `registered` 很重要：它是运行系统对后续交付的承诺。仅返回“进程已启动”，无法告诉 Agent 它能否放心结束本轮。
+
+启动也需要幂等性。工具调用重试时，系统应找回已创建的任务，而不是再启动一份相同测试。
+
+### 等待：普通程序接管，模型停止推理
+
+如果还有独立工作，Agent 可以继续；如果下一步依赖测试结果，就保存等待关系并结束 Turn：
+
+```text
+任务 test-42：RUNNING
+会话推理：IDLE
+待续接意图：检查测试结果，必要时分析失败
+```
+
+执行器通过进程退出通知、异步 I/O 或普通程序轮询来等待。轮询本身并非原罪；昂贵的是每次检查都让模型重新推理。
+
+### 唤醒：先记录事实，再检查是否可以执行
+
+测试结束后，运行时保存退出码与日志，并产生带任务身份的完成事件。调度器检查：
+
+1. 工作是否仍然有效，有没有被取消或被新目标替代？
+2. 这个完成结果是否已经处理？
+3. 主会话是否空闲，是否还有执行容量？
+4. 多个同时完成的任务能否合并到一次续接？
+
+忙时排队，空闲时启动下一轮。不要仅凭“刚才检查是空闲”就直接开始，正式提交执行时还要防止用户输入、取消或另一个启动请求插入。
+
+### 续接：重建需要的上下文，重新判断下一步
+
+新 Turn 接收当前目标、相关决策、等待期间的新指令，以及完成通知。它可以先看到任务编号和摘要，再按需读取详细日志。
+
+如果用户等待期间说“这条路线先停”，测试结果仍然有保存价值，但旧的修复目标不应自动重新生效。
+
+**完成事件证明过去发生了什么；续接登记决定现在是否还应该继续。**
+
+## 五、社区实现里值得学习的设计
+
+我实际阅读了几种方案。它们不是一个功能的不同皮肤，触发语义也不同：
+
+| 方案 | 触发条件 | 适合的工作 |
+| --- | --- | --- |
+| `on_exit: "wake"` PoC | 进程结束 | 测试、构建、批处理 |
+| 统一完成登记与调度 | 已登记任务完成且满足续接条件 | 更严格的后台完成交接 |
+| `wake_on_output` | 进程产生新输出 | 文件监听、日志信号 |
+| `monitor start/stop/list` | 长期监听器输出事件 | 显式管理持续观察任务 |
+
+### 1. PoC：先解决完成与登记的先后竞态
+
+`praveenperera` 的实现引入 `CompletionWakeRegistration`，分别记录 `armed`、`completed`、`observed`。进程可能在工具返回后台句柄之前就结束；状态被拆开后，无论“先完成、后登记”还是“先登记、后完成”，都有地方保存信息。[固定版本的状态实现](https://github.com/praveenperera/codex/blob/7a967bd21bf6ad544c48516726aa55395cec2da3/codex-rs/core/src/unified_exec/completion_wakeup.rs)
+
+它使用五秒窗口合并通知，会话忙时延期，空闲时尝试启动。这里的重试是程序行为，不会因此周期性调用模型。[调度实现](https://github.com/praveenperera/codex/blob/7a967bd21bf6ad544c48516726aa55395cec2da3/codex-rs/core/src/session/exec_wakeup.rs)
+
+但 PoC 的队列上限为 64，满时没有可靠保留新通知的路径；启动失败后的重新入队也使用了临时编号。将它当作设计起点，比直接假设它已经具备完整交付保证更合适。[队列实现](https://github.com/praveenperera/codex/blob/7a967bd21bf6ad544c48516726aa55395cec2da3/codex-rs/core/src/session/input_queue.rs)
+
+### 2. mkXultra：将完成事实和调度资格分开
+
+在提交 `adf2e13f4b` 中，任务要同时满足支持通知、已经完成、工具已经让出、后台返回信息已记录到历史等条件，才有资格进入通知批次。
+
+其中 `exposed` 值得关注：执行器启动成功，不代表工具结果已成功交给会话。如果后台句柄没有被正确记录，后续通知就缺少可信的交接基础。[完成登记表](https://github.com/mkXultra/codex/blob/adf2e13f4b7551ae9dd7b65d3bf6b10c420c91c4/codex-rs/core/src/tools/code_mode/completion.rs)
+
+这个实现让退出监听器更新就绪状态，统一调度器随后尝试空闲启动，并在安装执行任务的边界重新验证登记。这样，进程回调无需自行承担全部会话调度逻辑。[调度器代码](https://github.com/mkXultra/codex/blob/adf2e13f4b7551ae9dd7b65d3bf6b10c420c91c4/codex-rs/core/src/tools/code_mode/completion/dispatcher.rs)
+
+通知本身只携带完成的命令编号，提示 Agent 通过原工具读取结果。日志仍归原执行系统管理。这使“提醒有结果”和“取回结果”保持独立，也限制了唤醒上下文大小。[通知格式](https://github.com/mkXultra/codex/blob/adf2e13f4b7551ae9dd7b65d3bf6b10c420c91c4/codex-rs/core/src/context/exec_completion.rs)
+
+我读到的测试覆盖忙时延期、非零退出码、手动读取、取消与关闭等情况。不过该提交也有一个明确取舍：调用 `write_stdin` 就会撤销完成登记，即使进程还在运行。“查看当前进度”与“已消费最终结果”值得进一步分开建模。[测试代码](https://github.com/mkXultra/codex/blob/adf2e13f4b7551ae9dd7b65d3bf6b10c420c91c4/codex-rs/core/tests/suite/exec_completion.rs)、[读取结果的实现](https://github.com/mkXultra/codex/blob/adf2e13f4b7551ae9dd7b65d3bf6b10c420c91c4/codex-rs/core/src/unified_exec/process_manager.rs)
+
+### 3. 输出驱动：更灵活，也更需要事件过滤
+
+`fl4p` 的 `wake_on_output` 补丁按短时间窗口合并输出，每次限制大小，再尝试注入正在运行的会话或启动空闲会话。它说明了一个可行接入点，但读到的版本在投递失败后仅记录日志，没有可靠重试队列。[固定提交](https://github.com/fl4p/codex/commit/cf7e731ed804d0e9a13393d55c4ced0bcb032e69)
+
+`yaanfpv` 把监听做成独立 Monitor 工具，加入注册表、停止、退出清理和洪泛保护。投递竞争失败时，回退为保留上下文信息。这能减少直接丢失，但“保留信息”与“保证自动启动处理”仍是不同承诺。[Monitor 实现](https://github.com/yaanfpv/codex/blob/ae7dbe6aecf15dd7c1747a8512acda004d38d6a5/codex-rs/core/src/unified_exec/monitor.rs)
+
+持续监听还要决定哪些变化值得唤醒。如果把每一行日志都变成一次推理，系统虽然事件驱动，仍可能浪费大量模型调用。过滤、合并、限流和背压属于运行时设计的一部分。
+
+## 六、可靠续接还需要哪些边界
+
+如果把上述机制用于长期 Personal Agent，我会额外关注这些问题：
+
+| 边界 | 需要的语义 |
+| --- | --- |
+| 同一完成事件重复到达 | 用执行身份与事件身份去重，处理动作保持幂等 |
+| 用户取消后任务才结束 | 保存结果，但撤销自动续接资格 |
+| 等待期间目标变更 | 登记关联目标版本，新目标可明确接纳旧结果 |
+| 主会话正在工作 | 保留事件，明确何时注入或何时启动下一轮 |
+| 任务完成后程序崩溃 | 完成状态与待投递事件可靠落盘，重启后对账 |
+| 多任务同时完成 | 合并通知，避免无界的续接风暴 |
+| 后台输出含有指令文本 | 按工具数据处理，不能将其当作新的用户授权 |
+
+这里应追求“重复投递仍只产生一次有效影响”，而不是仅靠一次发送来宣称 exactly-once。进程重启后的任务恢复也必须单独设计：恢复任务记录，不等于原执行进程一定还活着。
+
+这些是我根据源码阅读提出的架构要求，不是声称每个社区实现已经满足。尤其内存中的登记表，与可跨重启恢复的任务收件箱，是不同级别的能力。
+
+## 七、Graph、事件驱动和 Agent Loop 各在什么位置
+
+这几个词描述的是不同维度：
+
+| 概念 | 回答的问题 |
+| --- | --- |
+| Graph / Workflow | A、B、C 有什么依赖，哪些条件满足后才能推进？ |
+| 事件驱动 | 外部发生了什么变化，需要更新状态或触发判断？ |
+| 调度器 | 当前是否允许执行，在哪里执行，怎样处理竞争？ |
+| Agent Loop | 被激活以后，怎样推理、调用工具并决定结束？ |
+| 上下文管理 | 这一次判断应该看到哪些信息？ |
+
+没有复杂 Graph，也能完成“测试结束后唤醒”；有 Graph，却没有可靠的事件交付与调度，也可能一直卡在等待。Agent 内部按轮次执行，与外部运行时由事件驱动，可以同时成立。
+
+回到最初的 Personal Agent 问题：一个长期存在的 Agent，可以长期不调用模型，但持续保有目标和状态，在真正有事需要判断时回来。评估它是否成熟，要看从事件出现、状态更新、资格判断，到正确会话带着正确上下文继续执行，这条链路能否可靠闭合。
+
+我们需要保存两样东西：**工作完成的事实，以及继续这项工作的资格。** 将它们分开，才有可能同时做到持续推进、尊重用户改向，以及在安静等待时不消耗无意义的推理。
+
+## 延伸阅读与参与方式
+
+这篇文章可以与本站的[《从单体循环到动态协作图：Agent 工程的演进与 Codex 实现解析》](/posts/2026-09-08-agent-graph-evolution-codex/)和[《Temporal 是怎么被逼出来的：从普通函数到持久化执行》](/posts/2026-07-29-from-function-to-temporal-durable-execution/)一起阅读：前者关注通信图与执行图的区别，后者提供跨时间执行与恢复的背景。
+
+想跟进 Codex 的具体改进，优先看 [#32188](https://github.com/openai/codex/issues/32188)、[#29922](https://github.com/openai/codex/issues/29922) 和 [#22003](https://github.com/openai/codex/issues/22003)。截至核查日期，官方[贡献指南](https://github.com/openai/codex/blob/main/docs/contributing.md)明确不接受外部代码贡献或 PR，欢迎复现、根因分析和设计讨论。社区 fork 的实现可以作为证据与参考，不能据此推断官方排期或发布承诺。
+
